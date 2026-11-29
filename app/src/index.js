@@ -1,2 +1,2 @@
 const app = require("./app");
-app.listen(3001, () => console.log("Hotel app on 3001"));
+app.listen(3000, () => console.log("Hotel app on 3000"));
