@@ -1,0 +1,117 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  ACR_NAME: hotelcicdwslzx
+  RESOURCE_GROUP: rg-hotelcicd
+  APP_NAME: hotel-app
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install
+        run: npm ci
+        working-directory: app
+      - name: Lint
+        run: npm run lint
+        working-directory: app
+      - name: Unit tests
+        run: npm test
+        working-directory: app
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: hotelcicdwslzx.azurecr.io/hotel-app:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t "$IMAGE" ./app
+
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Allow az extensions
+        run: az config set extension.use_dynamic_install=yes_without_prompt
+
+      - name: Push image to ACR
+        run: |
+          az acr login --name "$ACR_NAME"
+          docker push "$IMAGE"
+
+      - name: Remember the running image (for rollback)
+        id: prev
+        run: |
+          PREV=$(az containerapp show -n "$APP_NAME" -g "$RESOURCE_GROUP" \
+            --query "properties.template.containers[0].image" -o tsv)
+          echo "image=$PREV" >> "$GITHUB_OUTPUT"
+          echo "Currently running: $PREV"
+
+      - name: Deploy new revision
+        run: |
+          az containerapp update -n "$APP_NAME" -g "$RESOURCE_GROUP" --image "$IMAGE"
+
+      - name: Wait for the new revision to be healthy
+        run: |
+          REV=$(az containerapp show -n "$APP_NAME" -g "$RESOURCE_GROUP" \
+            --query properties.latestRevisionName -o tsv)
+          echo "Checking revision $REV"
+          for i in $(seq 1 30); do
+            HEALTH=$(az containerapp revision show -n "$APP_NAME" -g "$RESOURCE_GROUP" \
+              --revision "$REV" --query properties.healthState -o tsv)
+            PROV=$(az containerapp revision show -n "$APP_NAME" -g "$RESOURCE_GROUP" \
+              --revision "$REV" --query properties.provisioningState -o tsv)
+            echo "Attempt $i: health=$HEALTH provisioning=$PROV"
+            if [ "$HEALTH" = "Healthy" ] && [ "$PROV" = "Provisioned" ]; then exit 0; fi
+            if [ "$HEALTH" = "Unhealthy" ] || [ "$PROV" = "Failed" ]; then exit 1; fi
+            sleep 10
+          done
+          echo "Timed out waiting for a healthy revision"
+          exit 1
+
+      - name: Smoke test
+        run: |
+          FQDN=$(az containerapp show -n "$APP_NAME" -g "$RESOURCE_GROUP" \
+            --query properties.configuration.ingress.fqdn -o tsv)
+          curl -fsS --retry 5 --retry-delay 5 "https://$FQDN/health"
+
+      - name: Roll back to previous image
+        if: failure() && steps.prev.outputs.image != ''
+        run: |
+          echo "Release failed. Rolling back to ${{ steps.prev.outputs.image }}"
+          az containerapp update -n "$APP_NAME" -g "$RESOURCE_GROUP" \
+            --image "${{ steps.prev.outputs.image }}"
