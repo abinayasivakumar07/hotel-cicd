@@ -12,3 +12,8 @@ variable "project" {
   type    = string
   default = "hotelcicd"
 }
+
+variable "db_location" {
+  type    = string
+  default = "malaysiawest"
+}
