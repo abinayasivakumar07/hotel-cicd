@@ -15,6 +15,12 @@ resource "azurerm_key_vault" "kv" {
 
     secret_permissions = ["Get", "List", "Set", "Delete", "Purge", "Recover"]
   }
+  access_policy {
+    tenant_id = data.azurerm_client_config.current.tenant_id
+    object_id = azurerm_user_assigned_identity.app.principal_id
+
+    secret_permissions = ["Get", "List"]
+  }
 }
 
 resource "azurerm_key_vault_secret" "db_password" {

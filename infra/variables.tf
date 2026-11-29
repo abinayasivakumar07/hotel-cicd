@@ -17,3 +17,7 @@ variable "db_location" {
   type    = string
   default = "malaysiawest"
 }
+variable "app_port" {
+  type    = number
+  default = 3000
+}
